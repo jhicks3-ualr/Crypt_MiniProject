@@ -40,13 +40,83 @@ def key_derivation(a_share: int, b_share: int, v: int) -> tuple[bytes, bytes]:
     digest = hashlib.sha3_512(to_bytes(a_share) + to_bytes(b_share) + to_bytes(v)).digest()
     return digest[:32], digest[32:] #splites the 64 bytes output to create k1 and k2
 
-class Alice:
+#phase 3 class for encryption and hashing of messages
+class Phase3Sender:
+    def init_phase3(self) -> None:
+        self.send_seq = 0
+    #hmac hashing computation using the seq, nonce, and ciphertext, with warnings if k2 variable is missing
+    def compute_hmac(self, seq_bytes: bytes, nonce_96: bytes, ciphertext: bytes) -> bytes:
+        if not hasattr(self, "k2"):
+            raise ValueError("Missing k2 from Phase 2")
+        if not isinstance(self.k2, bytes) or len(self.k2) != 32:
+            raise ValueError("k2 must be 32 bytes")
+        return hmac.new(self.k2, seq_bytes + nonce_96 + ciphertext, hashlib.sha256).digest()
+    #AES CTR encryption function with error checking and forced big endian integers
+    def phase3_encrypt(self, plaintext: bytes) -> bytes:
+        if not hasattr(self, "k1") or not isinstance(self.k1, bytes) or len(self.k1) != 32:
+            raise ValueError("k1 must be 32 bytes from Phase 2")
+        if not hasattr(self, "send_seq"):
+            self.init_phase3()
+        if self.send_seq < 0 or self.send_seq >= (1 << (SEQ_LEN * 8)):
+            raise ValueError("Outgoing sequence number exhausted 4-byte counter")
+
+        seq_bytes = self.send_seq.to_bytes(SEQ_LEN, "big")
+        nonce_96 = secrets.token_bytes(NONCE_LEN)
+
+        cipher = AES.new(self.k1, AES.MODE_CTR, nonce=nonce_96)
+        ciphertext = cipher.encrypt(plaintext)
+
+        tag = self.compute_hmac(seq_bytes, nonce_96, ciphertext)
+        self.send_seq += 1
+        return seq_bytes + nonce_96 + ciphertext + tag
+
+#phase 4 message decryption
+class Phase4Receiver:
+    def init_phase4(self) -> None:
+        self.expected_recv_seq = 0
+    #hmac recompution to undo hashing
+    def recompute_hmac(self, seq_bytes: bytes, nonce_96: bytes, ciphertext: bytes) -> bytes:
+        if not hasattr(self, "k2") or not isinstance(self.k2, bytes) or len(self.k2) != 32:
+            raise ValueError("k2 must be 32 bytes from Phase 2")
+        return hmac.new(self.k2, seq_bytes + nonce_96 + ciphertext, hashlib.sha256).digest()
+    #message verification and decryption with seq checker and tag checker to return none if match not found
+    def phase4_verify_and_decrypt(self, packet: bytes) -> bytes | None:
+        if not hasattr(self, "k1") or not isinstance(self.k1, bytes) or len(self.k1) != 32:
+            raise ValueError("k1 must be 32 bytes from Phase 2")
+        if not hasattr(self, "expected_recv_seq"):
+            self.init_phase4()
+
+        min_len = SEQ_LEN + NONCE_LEN + TAG_LEN
+        if len(packet) < min_len:
+            return None 
+        #setting up math variables
+        seq_bytes = packet[:SEQ_LEN]
+        nonce_96 = packet[SEQ_LEN : SEQ_LEN + NONCE_LEN]
+        ciphertext = packet[SEQ_LEN + NONCE_LEN : -TAG_LEN]
+        tag = packet[-TAG_LEN:]
+
+        seq = int.from_bytes(seq_bytes, "big")
+        expected_tag = self.recompute_hmac(seq_bytes, nonce_96, ciphertext)
+
+        #here is the time tag checker and next expected sequence checker
+        if not hmac.compare_digest(tag, expected_tag) or seq != self.expected_recv_seq:
+            print("Error!! Corrupted Data: Ending Session...")
+            return None 
+
+        cipher = AES.new(self.k1, AES.MODE_CTR, nonce=nonce_96)
+        plaintext = cipher.decrypt(ciphertext)
+        self.expected_recv_seq += 1
+        return plaintext
+
+class Alice(Phase3Sender, Phase4Receiver):
     def __init__(self, q: int, g: int, p: int): ##handshake initiation, generates a random longterm signing key and public key
         self.q, self.g, self.p = q, g, p
         self.vk, self.sk = rsa.newkeys(2048)
         self.a = secrets.randbelow(q)
         self.A = pow(g, self.a, p) #required math formula listed in phase1 instructions
         self.B = None ##self.B is None until Alice recieves Bob's share
+        self.init_phase3()
+        self.init_phase4()
         print(" Alice has requested a SecureChat... ".center(75,'-'))
 
     ##Returns Alice's public share self.A to send to bob
@@ -74,13 +144,15 @@ class Alice:
         del v
 
 
-class Bob:
+class Bob(Phase3Sender, Phase4Receiver):
     def __init__(self, q: int, g: int, p: int): #initializes Bobs half of the handshake
         self.q, self.g, self.p = q, g, p
         self.vk, self.sk = rsa.newkeys(2048)
         self.b = secrets.randbelow(q)
         self.B = pow(g, self.b, p) #required math formula listed in phase1 instructions
         self.A = None
+        self.init_phase3()
+        self.init_phase4()
         print(" Bob has accepted SecureChat invitation... ".center(75,'-'))
 
     ##Stores alices incoming signature and returns bobs signature
@@ -106,69 +178,3 @@ class Bob:
         v = 0
         del v
 
-#phase 3 class for encryption and hashing of messages
-class Phase3SenderMixin:
-    def init_phase3(self) -> None:
-        self.send_seq = 0
-
-    def compute_hmac(self, seq_bytes: bytes, nonce_96: bytes, ciphertext: bytes) -> bytes:
-        if not hasattr(self, "k2") or not isinstance(self, "k2") and not hasattr(self, "k2"):
-            raise ValueError("Missing k2 from Phase 2")
-        if not isinstance(self.k2, bytes) or len(self.k2) != 32:
-            raise ValueError("k2 must be 32 bytes")
-        return hmac.new(self.k2, seq_bytes + nonce_96 + ciphertext, hashlib.sha256).digest()
-
-    def phase3_encrypt(self, plaintext: bytes) -> bytes:
-        if not hasattr(self, "k1") or not isinstance(self.k1, bytes) or len(self.k1) != 32:
-            raise ValueError("k1 must be 32 bytes from Phase 2")
-        if not hasattr(self, "send_seq"):
-            self.init_phase3()
-        if self.send_seq < 0 or self.send_seq >= (1 << (SEQ_LEN * 8)):
-            raise ValueError("Outgoing sequence number exhausted 4-byte counter")
-
-        seq_bytes = self.send_seq.to_bytes(SEQ_LEN, "big")
-        nonce_96 = secrets.token_bytes(NONCE_LEN)
-
-        cipher = AES.new(self.k1, AES.MODE_CTR, nonce=nonce_96)
-        ciphertext = cipher.encrypt(plaintext)
-
-        tag = self._compute_hmac(seq_bytes, nonce_96, ciphertext)
-        self.send_seq += 1
-        return seq_bytes + nonce_96 + ciphertext + tag
-
-
-class Phase4ReceiverMixin:
-    def init_phase4(self) -> None:
-        self.expected_recv_seq = 0
-
-    def _recompute_hmac(self, seq_bytes: bytes, nonce_96: bytes, ciphertext: bytes) -> bytes:
-        if not hasattr(self, "k2") or not isinstance(self.k2, bytes) or len(self.k2) != 32:
-            raise ValueError("k2 must be 32 bytes from Phase 2")
-        return hmac.new(self.k2, seq_bytes + nonce_96 + ciphertext, hashlib.sha256).digest()
-
-    def phase4_verify_and_decrypt(self, packet: bytes) -> bytes | None:
-        if not hasattr(self, "k1") or not isinstance(self.k1, bytes) or len(self.k1) != 32:
-            raise ValueError("k1 must be 32 bytes from Phase 2")
-        if not hasattr(self, "expected_recv_seq"):
-            self.init_phase4()
-
-        min_len = SEQ_LEN + NONCE_LEN + TAG_LEN
-        if len(packet) < min_len:
-            return None  # ⊥
-
-        seq_bytes = packet[:SEQ_LEN]
-        nonce_96 = packet[SEQ_LEN : SEQ_LEN + NONCE_LEN]
-        ciphertext = packet[SEQ_LEN + NONCE_LEN : -TAG_LEN]
-        tag = packet[-TAG_LEN:]
-
-        seq = int.from_bytes(seq_bytes, "big")
-        expected_tag = self._recompute_hmac(seq_bytes, nonce_96, ciphertext)
-
-        # Constant-time tag check AND strict next-expected sequence check; do not advance on failure
-        if not hmac.compare_digest(tag, expected_tag) or seq != self.expected_recv_seq:
-            return None  # ⊥
-
-        cipher = AES.new(self.k1, AES.MODE_CTR, nonce=nonce_96)
-        plaintext = cipher.decrypt(ciphertext)
-        self.expected_recv_seq += 1
-        return plaintext
